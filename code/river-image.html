@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+/* Code generated from 
+<head>
+  <meta charset="utf-8" />
+  <title>Flowing River in Mountains — Canvas (No Libraries)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    html, body { margin: 0; padding: 0; background: #0e1116; height: 100%; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    .overlay {
+      position: fixed; left: 16px; bottom: 12px;
+      color: rgba(255,255,255,0.8);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      font-size: 12px; user-select: none;
+      background: rgba(0,0,0,0.25); padding: 6px 8px; border-radius: 6px;
+      backdrop-filter: blur(4px);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="overlay">Canvas — Flowing River • Press <b>R</b> to regenerate</div>
+
+  <script>
+/**
+ * Flowing River in Mountain Landscape — Vanilla Canvas
+ * No external libraries. Responsive, animated, and regenerates on 'R'.
+ * - Layered mountains (Perlin noise + parallax drift)
+ * - Spline river (Catmull–Rom), widening downstream
+ * - Flowing water particles (foam streaks along tangent)
+ * - Soft sky gradient + drifting cloud puffs
+ */
+
+(() => {
+  /* ----------------------------- Utilities ----------------------------- */
+
+  // Device-pixel-ratio aware canvas
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  function resizeCanvas() {
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const w = Math.floor(window.innerWidth);
+    const h = Math.floor(window.innerHeight);
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    W = w; H = h;
+  }
+  window.addEventListener('resize', () => { resizeCanvas(); initScene(); });
+
+  // Seeded RNG (mulberry32)
+  function mulberry32(seed) {
+    return function() {
+      let t = seed += 0x6D2B79F5;
+      t = Math.imul(t ^ t >>> 15, t | 1);
+      t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  // Minimal 2D Perlin noise
+  function createPerlin2D(seed = 1337) {
+    const rand = mulberry32(seed);
+    const p = new Uint8Array(512);
+    const perm = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) perm[i] = i;
+    for (let i = 255; i > 0; i--) { // Fisher–Yates shuffle
+      const j = Math.floor(rand() * (i + 1));
+      [perm[i], perm[j]] = [perm[j], perm[i]];
+    }
+    for (let i = 0; i < 512; i++) p[i] = perm[i & 255];
+    const fade = t => t * t * t * (t * (t * 6 - 15) + 10);
+    const lerp = (a, b, t) => a + t * (b - a);
+    const grad = (hash, x, y) => {
+      const h = hash & 3;
+      const u = h < 2 ? x : y;
+      const v = h < 2 ? y : x;
+      return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
+    };
+    return (x, y) => {
+      const X = Math.floor(x) & 255;
+      const Y = Math.floor(y) & 255;
+      const xf = x - Math.floor(x);
+      const yf = y - Math.floor(y);
+      const u = fade(xf), v = fade(yf);
+      const aa = p[X + p[Y]];
+      const ab = p[X + p[Y + 1]];
+      const ba = p[X + 1 + p[Y]];
+      const bb = p[X + 1 + p[Y + 1]];
+      const x1 = lerp(grad(aa, xf, yf), grad(ba, xf - 1, yf), u);
+      const x2 = lerp(grad(ab, xf, yf - 1), grad(bb, xf - 1, yf - 1), u);
+      return (lerp(x1, x2, v) + 1) * 0.5; // [0,1]
+    };
+  }
+
+  // Vector helpers
+  const vAdd = (a, b) => ({ x: a.x + b.x, y: a.y + b.y });
+  const vSub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y });
+  const vMul = (a, s) => ({ x: a.x * s, y: a.y * s });
+  const vLen = a => Math.hypot(a.x, a.y);
+  const vNorm = a => { const l = vLen(a) || 1; return { x: a.x / l, y: a.y / l }; };
+  const vPerp = a => ({ x: -a.y, y: a.x });
+
+  // Catmull–Rom interpolation
+  function catmullRom(p0, p1, p2, p3, t) {
+    const t2 = t * t, t3 = t2 * t;
+    return {
+      x: 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * t + (2*p0.x - 5*p1.x + 4*p2.x - p3.x) * t2 + (-p0.x + 3*p1.x - 3*p2.x + p3.x) * t3),
+      y: 0.5 * ((2 * p1.y) + (-p0.y + p2.y) * t + (2*p0.y - 5*p1.y + 4*p2.y - p3.y) * t2 + (-p0.y + 3*p1.y - 3*p2.y + p3.y) * t3)
+    };
+  }
+
+  function easeInOutCubic(x) { return x < 0.5 ? 4*x*x*x : 1 - Math.pow(-2*x + 2, 3) / 2; }
+
+  /* ----------------------------- Scene State ---------------------------- */
+
+  let W = 0, H = 0;
+  let rng = mulberry32(1);
+  let noise2D = createPerlin2D(1);
+  let startTime = performance.now();
+
+  const CFG = {
+    river: { samples: 180, baseWidth: 0.010, endWidth: 0.11, color: '#2e9fd8' },
+    water: { count: 520, sizeMin: 0.9, sizeMax: 2.2, alpha: 0.55, speedMin: 0.06, speedMax: 0.20 },
+    mountains: [
+      { amp: 120, freq: 0.0018, speed: 0.05, color: '#1b2a41', alpha: 1.00 },
+      { amp: 180, freq: 0.0015, speed: 0.035, color: '#253a58', alpha: 0.94 },
+      { amp: 240, freq: 0.0012, speed: 0.020, color: '#2f4a6f', alpha: 0.90 },
+      { amp: 320, freq: 0.0010, speed: 0.010, color: '#3a5d87', alpha: 0.86 }
+    ],
+    sky: { top: '#8fc9ff', bottom: '#d6ecff' },
+    clouds: { count: 12, alpha: 0.16, speedMin: 10, speedMax: 32 }
+  };
+
+  let riverCtrl = [];
+  let waterParticles = [];
+  let clouds = [];
+
+  function reseed() {
+    const seed = Math.floor(Math.random() * 1e9) ^ Date.now();
+    rng = mulberry32(seed);
+    noise2D = createPerlin2D(seed);
+  }
+
+  /* --------------------------- Scene Generation ------------------------- */
+
+  function rand(min = 0, max = 1) { return min + (max - min) * rng(); }
+  function randi(min, max) { return Math.floor(rand(min, max)); }
+
+  function generateRiverControlPoints() {
+    const w = W, h = H;
+    const m = 0.08 * w;
+    const pts = [];
+    // gentle S-shape
+    pts.push({ x: m * (1 + rand()),                y: h * (0.18 + 0.05 * rand()) });
+    pts.push({ x: w * (0.30 + 0.05 * rand()),      y: h * (0.30 + 0.05 * rand()) });
+    pts.push({ x: w * (0.58 + 0.08 * rand()),      y: h * (0.48 + 0.06 * rand()) });
+    pts.push({ x: w * (0.40 + 0.05 * rand()),      y: h * (0.66 + 0.05 * rand()) });
+    pts.push({ x: w * (0.80 + 0.04 * rand()),      y: h * (0.88 + 0.04 * rand()) });
+    pts.push({ x: w + m,                           y: h + m }); // off-canvas continuation
+    return pts;
+  }
+
+  function riverPoint(u) {
+    const n = riverCtrl.length;
+    const totalSpan = (n - 1) - 2;
+    const scaled = Math.max(0, Math.min(1, u)) * totalSpan;
+    const i = Math.floor(scaled) + 1;
+    const t = scaled - Math.floor(scaled);
+    const p0 = riverCtrl[i - 1];
+    const p1 = riverCtrl[i];
+    const p2 = riverCtrl[i + 1];
+    const p3 = riverCtrl[Math.min(i + 2, n - 1)];
+    return catmullRom(p0, p1, p2, p3, t);
+  }
+
+  function riverTangent(u) {
+    const eps = 0.001;
+    const a = riverPoint(Math.max(0, Math.min(1, u)));
+    const b = riverPoint(Math.max(0, Math.min(1, u + eps)));
+    return vNorm(vSub(b, a));
+  }
+
+  function riverNormal(u) { const t = riverTangent(u); return vPerp(t); }
+
+  function riverWidth(u) {
+    const m = Math.min(W, H);
+    const start = CFG.river.baseWidth * m;
+    const end = CFG.river.endWidth * m;
+    return start + (end - start) * easeInOutCubic(Math.max(0, Math.min(1, u)));
+  }
+
+  function initScene() {
+    riverCtrl = generateRiverControlPoints();
+
+    // Water particles
+    waterParticles = [];
+    for (let i = 0; i < CFG.water.count; i++) {
+      waterParticles.push({
+        u: rand(0, 1),
+        side: rng() < 0.5 ? -1 : 1,
+        offset: rand(-1, 1),
+        speed: rand(CFG.water.speedMin, CFG.water.speedMax),
+        size: rand(CFG.water.sizeMin, CFG.water.sizeMax),
+        tw: rand(0, 1000)
+      });
+    }
+
+    // Clouds
+    clouds = [];
+    for (let i = 0; i < CFG.clouds.count; i++) {
+      clouds.push({
+        x: rand(-0.3 * W, 1.1 * W),
+        y: rand(0.06 * H, 0.30 * H),
+        scale: rand(0.7, 1.6),
+        speed: rand(CFG.clouds.speedMin, CFG.clouds.speedMax),
+        alpha: CFG.clouds.alpha * rand(0.8, 1.4),
+        s: rand(0, 1000)
+      });
+    }
+  }
+
+  /* ------------------------------- Drawing ------------------------------ */
+
+  function drawSky() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, CFG.sky.top);
+    g.addColorStop(1, CFG.sky.bottom);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawMountains(tSec) {
+    for (let i = CFG.mountains.length - 1; i >= 0; i--) {
+      const layer = CFG.mountains[i];
+      const baseY = (0.32 + (i / (CFG.mountains.length - 1)) * (0.78 - 0.32)) * H;
+      ctx.beginPath();
+      ctx.moveTo(0, H);
+      const freq = layer.freq;
+      const speed = layer.speed;
+      for (let x = 0; x <= W; x += 2) {
+        const ny = noise2D(x * freq, tSec * speed * 2.0 + i * 1.7);
+        const y = baseY - ny * layer.amp;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(W, H);
+      ctx.closePath();
+      ctx.fillStyle = applyAlpha(layer.color, layer.alpha);
+      ctx.fill();
+    }
+  }
+
+  function drawHaze() {
+    const h = 0.18 * H;
+    for (let y = 0; y < h; y++) {
+      const a = (y / h) * 0.28;
+      ctx.fillStyle = `rgba(255,255,255,${a.toFixed(3)})`;
+      ctx.fillRect(0, H - h + y, W, 1);
+    }
+  }
+
+  function drawClouds(dt) {
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x > W + 220) {
+        c.x = -240;
+        c.y = rand(0.06 * H, 0.30 * H);
+        c.scale = rand(0.7, 1.6);
+        c.speed = rand(CFG.clouds.speedMin, CFG.clouds.speedMax);
+        c.alpha = CFG.clouds.alpha * rand(0.8, 1.4);
+      }
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.scale, c.scale);
+      ctx.globalAlpha = c.alpha;
+      ctx.fillStyle = '#ffffff';
+      // puff cluster
+      for (let i = 0; i < 7; i++) {
+        const ox = (i - 3) * 32 + noise2D(c.s + i, performance.now() * 0.0005) * 10;
+        const oy = noise2D(c.s - i, performance.now() * 0.0005) * 10;
+        drawEllipse(ox, oy, 90 - Math.abs(i - 3) * 10, 60 - Math.abs(i - 3) * 6);
+      }
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawEllipse(cx, cy, w, h) {
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, w * 0.5, h * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawRiverBody() {
+    const N = CFG.river.samples;
+    const left = new Array(N + 1);
+    const right = new Array(N + 1);
+    for (let i = 0; i <= N; i++) {
+      const u = i / N;
+      const c = riverPoint(u);
+      const n = riverNormal(u);
+      const w = 0.5 * riverWidth(u);
+      left[i] = { x: c.x - n.x * w, y: c.y - n.y * w };
+      right[i] = { x: c.x + n.x * w, y: c.y + n.y * w };
+    }
+
+    // main fill
+    ctx.fillStyle = CFG.river.color;
+    ctx.beginPath();
+    ctx.moveTo(left[0].x, left[0].y);
+    for (let i = 1; i <= N; i++) ctx.lineTo(left[i].x, left[i].y);
+    for (let i = N; i >= 0; i--) ctx.lineTo(right[i].x, right[i].y);
+    ctx.closePath();
+    ctx.globalAlpha = 0.92;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // inner ribbons for subtle gradient
+    for (let k = 1; k <= 6; k++) {
+      const f = lerp(0.82, 0.35, k / 6);
+      const a = lerp(0.14, 0.03, k / 6);
+      ctx.fillStyle = `rgba(255,255,255,${a.toFixed(3)})`;
+      ctx.beginPath();
+      for (let i = 0; i <= N; i++) {
+        const u = i / N;
+        const c = riverPoint(u);
+        const n = riverNormal(u);
+        const w = 0.5 * riverWidth(u) * f;
+        ctx.lineTo(c.x - n.x * w, c.y - n.y * w);
+      }
+      for (let i = N; i >= 0; i--) {
+        const u = i / N;
+        const c = riverPoint(u);
+        const n = riverNormal(u);
+        const w = 0.5 * riverWidth(u) * f;
+        ctx.lineTo(c.x + n.x * w, c.y + n.y * w);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawWaterParticles(dt) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.62)';
+    for (const p of waterParticles) {
+      // speed increases downstream
+      const widen = 0.6 + 0.8 * easeInOutCubic(p.u);
+      p.u += p.speed * widen * dt * 0.12;
+      if (p.u > 1.02) {
+        p.u = rand(-0.06, 0.02);
+        p.side = rng() < 0.5 ? -1 : 1;
+        p.offset = rand(-1, 1);
+        p.speed = rand(CFG.water.speedMin, CFG.water.speedMax);
+        p.size = rand(CFG.water.sizeMin, CFG.water.sizeMax);
+      }
+      const c = riverPoint(p.u);
+      const n = riverNormal(p.u);
+      const tvec = riverTangent(p.u);
+      const w = riverWidth(p.u);
+      const lateral = (noise2D(p.offset + performance.now() * 0.0006, p.u * 10) - 0.5) * 0.25 * w;
+      const d = (0.25 + 0.75 * Math.pow(p.u, 1.1)) * 0.45 * w * (0.3 + 0.7 * noise2D(p.offset, 0));
+      const pos = { x: c.x + n.x * (p.side * d + lateral), y: c.y + n.y * (p.side * d + lateral) };
+      const len = p.size * (1.8 + 2.2 * Math.pow(p.u, 1.2));
+      const pos2 = { x: pos.x + tvec.x * len, y: pos.y + tvec.y * len };
+      ctx.lineWidth = p.size;
+      ctx.beginPath();
+      ctx.moveTo(pos.x, pos.y);
+      ctx.lineTo(pos2.x, pos2.y);
+      ctx.stroke();
+    }
+  }
+
+  function drawFrame(ts) {
+    const tSec = (ts - startTime) / 1000;
+    const dt = Math.min(0.05, (ts - (drawFrame.prev || ts)) / 1000);
+    drawFrame.prev = ts;
+
+    drawSky();
+    drawClouds(dt);
+    drawMountains(tSec);
+    drawRiverBody();
+    drawWaterParticles(dt);
+    drawHaze();
+
+    requestAnimationFrame(drawFrame);
+  }
+
+  /* ------------------------------- Helpers ------------------------------ */
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  function hexToRgb(hex) {
+    const s = hex.replace('#','');
+    const n = parseInt(s.length === 3 ? s.split('').map(c=>c+c).join('') : s, 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+
+  function applyAlpha(hex, a = 1) {
+    const { r, g, b } = hexToRgb(hex);
+    return `rgba(${r},${g},${b},${a})`;
+  }
+
+  /* -------------------------------- Start ------------------------------- */
+
+  function start() {
+    resizeCanvas();
+    reseed();
+    initScene();
+    requestAnimationFrame(drawFrame);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r' || e.key === 'R') {
+      reseed();
+      initScene();
+    }
+  });
+
+  start();
+})();
+  </script>
+</body>
+</html>
